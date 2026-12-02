@@ -82,6 +82,24 @@ runs alternated.
 |---|---|---|
 | stock upstream | 7.57–7.61 | — |
 | 0002: unary ops (tanh, sigmoid) on fewer rows than threads are split by elements, so all threads work (the unary rows of the profile: 10.3 → 3.2 ms) | **7.91–7.92** | bit-identical |
+| 0003: the loop controller (12 nodes: concat, RMS norm, three F32 matmuls, tanh, mul, sub, add) as one node with 3 barriers instead of 12 | **8.05–8.07** (7.95–7.96 with `GGML_INK2_FUSE=0`) | bit-identical |
+
+Tried and dropped, because they did not help on this CPU:
+
+- AVX-512 versions of the Q8_0 and NVFP4 dot products (bit-identical to upstream's): no faster than upstream's AVX2 code,
+  which already reads at 58–61 GB/s (Q8_0) and 47 GB/s (NVFP4) in a loop of its own with 11 threads, one per core;
+  AVX-512 lowers this CPU's clock. A repacked Q8_0 layout gained 4 %.
+- Runs of small nodes on one thread with one barrier per run: +0.7 % at best, slower with longer runs.
+- 2 MB pages for the weights (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`): 1–2 % slower.
+- DSpark speculative decoding (upstream's `--spec-type draft-dspark`, the drafter in the same Hugging Face repo, 7 tokens
+  ahead), 6 prompts × 128 greedy tokens: 1.34× on code, 0.43–0.99× on the rest, 0.74× overall. Checking 8 drafted
+  tokens makes each of them choose its own 8 experts per layer, so a step reads about 50 of the 128 experts instead
+  of 8: about three times the bytes of a plain step.
+
+Where the time is now (steady-state profile, the first graph left out; 121.6 ms in nodes per token): NVFP4 experts
+43.1 ms at 36.5 GB/s, Q8_0 attention matrices 38.7 ms at 35.4 GB/s, small ops 13.2 ms, the output head 8.3 ms at
+59.2 GB/s, F32/BF16 matrices 6.7 ms, the fused controllers 6.5 ms, Q8_0 experts 5.0 ms. The attention matmuls carry
+about 50 µs of fixed cost each (288 per token); in a graph of nothing but matmuls the same ggml code carries 14–30 µs.
 
 What upstream runs on this CPU: Q8_0 and NVFP4 matrices go through 256-bit (AVX2) dot products, one weight row and
 one token at a time, with no repacked layout (upstream repacks Q8_0 for ARM only).

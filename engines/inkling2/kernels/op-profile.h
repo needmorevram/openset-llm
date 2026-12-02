@@ -5,7 +5,8 @@
 // includes waiting for the slowest thread and the barrier itself. Times are summed by kind: the op, the weight type
 // and shape for MUL_MAT (the type for MUL_MAT_ID), and the node's name with the layer numbers taken out ("ffn_moe_down-#"). At exit the
 // table goes to stderr, sorted by time, with the weight bytes each matmul kind read and the rate it read them at
-// (MUL_MAT_ID counts only the experts the ids select). GGML_OP_PROFILE=2 also prints each graph's node count.
+// (MUL_MAT_ID counts only the experts the ids select). The first graph is left out: it runs cold (first touch of
+// the caches and buffers) and would inflate every row. GGML_OP_PROFILE=2 also prints each graph's node count.
 #pragma once
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@ static struct opp_row opp_rows[OPP_MAX_ROWS];
 static int    opp_n_rows;
 static int    opp_state = -1;   // -1 unknown, 0 off, 1 on, 2 on + per-graph lines
 static long   opp_graphs;
+static long   opp_seen;     // graphs seen, the first one included
 static double opp_graph_us;
 
 static double opp_now_us(void) {
@@ -88,6 +90,8 @@ static void opp_name(const char * name, char * out, size_t n) {
     out[o] = 0;
 }
 
+static void opp_add_key(const char * key, double us, double bytes);
+
 static void opp_add(const struct ggml_tensor * node, int n_fused, double us) {
     char name[64], key[112];
     opp_name(node->name, name, sizeof(name));
@@ -105,6 +109,13 @@ static void opp_add(const struct ggml_tensor * node, int n_fused, double us) {
     } else {
         snprintf(key, sizeof(key), "%s%s [%s]", ggml_op_name(node->op), n_fused > 0 ? " +fused" : "", name);
     }
+    opp_add_key(key, us, bytes);
+}
+
+static void opp_add_key(const char * key, double us, double bytes) {
+    if (opp_seen == 0) {
+        return;   // the first graph runs cold: left out
+    }
     int i = 0;
     while (i < opp_n_rows && strcmp(opp_rows[i].key, key) != 0) {
         ++i;
@@ -121,4 +132,15 @@ static void opp_add(const struct ggml_tensor * node, int n_fused, double us) {
     opp_rows[i].us    += us;
     opp_rows[i].calls += 1;
     opp_rows[i].bytes += bytes;
+}
+
+// called by thread 0 at the end of each graph
+static void opp_graph_done(double us, int n_nodes) {
+    if (opp_seen++ > 0) {
+        opp_graph_us += us;
+        opp_graphs++;
+    }
+    if (opp_state == 2) {
+        fprintf(stderr, "op profile: graph of %d nodes\n", n_nodes);
+    }
 }
