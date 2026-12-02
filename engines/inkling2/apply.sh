@@ -3,7 +3,9 @@
 # checkout's tracked files are reset first.
 #   sh engines/inkling2/apply.sh <llama.cpp checkout>
 # 1. kernels/*  -> ggml/src/ggml-cpu/
-# 2. patches/0*.patch, in order: 0001 op profile (GGML_OP_PROFILE=1; kernels/op-profile.h)
+# 2. patches/0*.patch, in order:
+#    0001 op profile (GGML_OP_PROFILE=1; kernels/op-profile.h)
+#    0002 unary ops on fewer rows than threads are split by elements (decoding; bit-identical)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=${1:?usage: apply.sh <llama.cpp checkout>}

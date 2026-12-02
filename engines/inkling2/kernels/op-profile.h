@@ -3,7 +3,7 @@
 //
 // Thread 0 times every node from the start of its compute to the end of the barrier after it, so a node's time
 // includes waiting for the slowest thread and the barrier itself. Times are summed by kind: the op, the weight type
-// for MUL_MAT / MUL_MAT_ID, and the node's name with the layer numbers taken out ("ffn_moe_down-#"). At exit the
+// and shape for MUL_MAT (the type for MUL_MAT_ID), and the node's name with the layer numbers taken out ("ffn_moe_down-#"). At exit the
 // table goes to stderr, sorted by time, with the weight bytes each matmul kind read and the rate it read them at
 // (MUL_MAT_ID counts only the experts the ids select). GGML_OP_PROFILE=2 also prints each graph's node count.
 #pragma once
@@ -94,7 +94,8 @@ static void opp_add(const struct ggml_tensor * node, int n_fused, double us) {
     double bytes = 0;
     const struct ggml_tensor * w = node->src[0];
     if (node->op == GGML_OP_MUL_MAT && w) {
-        snprintf(key, sizeof(key), "MUL_MAT %s [%s]", ggml_type_name(w->type), name);
+        snprintf(key, sizeof(key), "MUL_MAT %s %lldx%lld [%s]", ggml_type_name(w->type), (long long) w->ne[0],
+                 (long long) w->ne[1], name);
         bytes = (double) ggml_nbytes(w);
     } else if (node->op == GGML_OP_MUL_MAT_ID && w) {
         const struct ggml_tensor * ids = node->src[2];

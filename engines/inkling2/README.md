@@ -72,6 +72,20 @@ token, 128.6 ms of it in nodes):
 At one socket's 62 GB/s the weights alone take 64 ms. The rest is the matmul kernels reading at 22–41 GB/s instead
 of ~60, and ~34 ms of small ops.
 
+## Step 3: kernels and small ops, one change at a time
+
+Each change is checked against the stock build (patch 0001 only) on 6 prompts × 48–96 greedy tokens: every token and
+every top-2 logprob must be bit-equal. Speed: llama-bench tg32, socket 1, 11 threads, `-lm none`, stock and patched
+runs alternated.
+
+| change | decode tok/s | output |
+|---|---|---|
+| stock upstream | 7.57–7.61 | — |
+| 0002: unary ops (tanh, sigmoid) on fewer rows than threads are split by elements, so all threads work (the unary rows of the profile: 10.3 → 3.2 ms) | **7.91–7.92** | bit-identical |
+
+What upstream runs on this CPU: Q8_0 and NVFP4 matrices go through 256-bit (AVX2) dot products, one weight row and
+one token at a time, with no repacked layout (upstream repacks Q8_0 for ARM only).
+
 ## Next
 
 1. Kernels for this CPU: NVFP4 experts and Q8_0 matrices with AVX-512 (no VNNI), and fewer, fused small ops.

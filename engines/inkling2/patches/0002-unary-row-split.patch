@@ -1,0 +1,37 @@
+diff --git a/ggml/src/ggml-cpu/unary-ops.cpp b/ggml/src/ggml-cpu/unary-ops.cpp
+index f5d57d6f9..fc2ce6125 100644
+--- a/ggml/src/ggml-cpu/unary-ops.cpp
++++ b/ggml/src/ggml-cpu/unary-ops.cpp
+@@ -118,6 +118,32 @@ static void apply_unary_op(const ggml_compute_params * params, ggml_tensor * dst
+     GGML_ASSERT( nb0 == sizeof(dst_t));
+     GGML_ASSERT(nb00 == sizeof(src0_t));
+ 
++    // openset-llm (engines/inkling2, 0002): fewer rows than threads (decoding: one row, or one per chosen expert) are
++    // cut into pieces so that every thread works. vec_unary_op treats each element on its own, so where a row is cut
++    // changes nothing in the result.
++    const int64_t nr = ggml_nrows(src0);
++    if (nr < params->nth && ne0 >= 512) {
++        const int64_t npiece = (params->nth + nr - 1)/nr;
++        const int64_t piece  = (ne0 + npiece - 1)/npiece;
++        for (int64_t u = params->ith; u < nr*npiece; u += params->nth) {
++            const int64_t ir = u/npiece;
++            const int64_t e0 = (u % npiece)*piece;
++            const int64_t e1 = e0 + piece < ne0 ? e0 + piece : ne0;
++            if (e0 >= e1) {
++                continue;
++            }
++            const int64_t i03 = ir/(ne02*ne01);
++            const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
++            const int64_t i01 = (ir - i03*ne02*ne01 - i02*ne01);
++
++            dst_t        * dst_ptr  = (dst_t  *)       ((char *)       dst->data  + i03*nb3  + i02*nb2  + i01*nb1 );
++            const src0_t * src0_ptr = (const src0_t *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
++
++            vec_unary_op<op>(e1 - e0, dst_ptr + e0, src0_ptr + e0);
++        }
++        return;
++    }
++
+     const auto [ir0, ir1] = get_thread_range(params, src0);
+ 
+     for (int64_t ir = ir0; ir < ir1; ++ir) {
