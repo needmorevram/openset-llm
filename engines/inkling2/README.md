@@ -83,13 +83,40 @@ runs alternated.
 | stock upstream | 7.57–7.61 | — |
 | 0002: unary ops (tanh, sigmoid) on fewer rows than threads are split by elements, so all threads work (the unary rows of the profile: 10.3 → 3.2 ms) | **7.91–7.92** | bit-identical |
 | 0003: the loop controller (12 nodes: concat, RMS norm, three F32 matmuls, tanh, mul, sub, add) as one node with 3 barriers instead of 12 | **8.05–8.07** (7.95–7.96 with `GGML_INK2_FUSE=0`) | bit-identical |
+| 0004: one-token matmuls quantize the activation into a buffer of each thread's own and split the rows evenly by thread (no shared buffer, no shared chunk counter, one barrier less) | **9.21–9.26** (8.00 with `GGML_DECODE_MM=0`) | bit-identical |
+
+Why 0004 matters: upstream quantizes each matmul's activation into the shared work buffer, every thread a slice,
+then every thread reads all of it for every weight row. A graph of nothing but one-token Q8_0 matmuls (2304 → 3072)
+read its weights at 46.6 GB/s on one socket (11 threads) and 44.8 GB/s on two (22 threads); with the activation
+quantized beforehand, 55.8 and 98.3 GB/s.
+
+## Both sockets
+
+With 0004 each thread computes the same rows of a matrix every time, and moves those rows' pages to its own NUMA node
+the first time (`GGML_DECODE_MM_PLACE`, default on). Number the threads socket by socket and each socket reads its
+own part of every matrix:
+
+```sh
+OMP_PLACES="$(python3 -c "print(','.join(['{%d}'%c for c in range(0,22,2)] + ['{%d}'%c for c in range(1,22,2)]))")" \
+OMP_PROC_BIND=close llama-bench -m model.gguf -lm none -t 22 -p 0 -n 128 -r 6
+```
+
+(this machine: even CPUs are socket 0, odd ones socket 1, 0–43 the first hyperthread of each core). The first
+repetitions move pages and are slower; then 10.6–10.9 tok/s (22 threads), against 11.5 with the pages interleaved
+between the sockets and no placement, and 9.2 on one socket. The output is bit-identical to the stock build (6 prompts
+× 128 greedy tokens).
+
+Where a token's time goes on two sockets (98.9 ms; profile after 100 graphs): NVFP4 experts 27.7 ms (56.8 GB/s), small
+ops 24.7 ms (each barrier now spans both sockets: about 5.8 µs per node), Q8_0 attention matrices 15.8 ms (86.7 GB/s),
+the fused controllers 10.7 ms, F32/BF16 matrices 9.8 ms, the output head 4.2 ms (117 GB/s), Q8_0 experts 3.7 ms.
 
 Tried and dropped, because they did not help on this CPU:
 
 - AVX-512 versions of the Q8_0 and NVFP4 dot products (bit-identical to upstream's): no faster than upstream's AVX2 code,
   which already reads at 58–61 GB/s (Q8_0) and 47 GB/s (NVFP4) in a loop of its own with 11 threads, one per core;
   AVX-512 lowers this CPU's clock. A repacked Q8_0 layout gained 4 %.
-- Runs of small nodes on one thread with one barrier per run: +0.7 % at best, slower with longer runs.
+- Runs of small nodes on one thread with one barrier per run: +0.7 % at best on one socket, slower with longer
+  runs; on two sockets +4–10 %, not kept yet.
 - 2 MB pages for the weights (`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`): 1–2 % slower.
 - DSpark speculative decoding (upstream's `--spec-type draft-dspark`, the drafter in the same Hugging Face repo, 7 tokens
   ahead), 6 prompts × 128 greedy tokens: 1.34× on code, 0.43–0.99× on the rest, 0.74× overall. Checking 8 drafted

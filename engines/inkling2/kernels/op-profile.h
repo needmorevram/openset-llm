@@ -27,6 +27,7 @@ static int    opp_n_rows;
 static int    opp_state = -1;   // -1 unknown, 0 off, 1 on, 2 on + per-graph lines
 static long   opp_graphs;
 static long   opp_seen;     // graphs seen, the first one included
+static long   opp_skip(void);
 static double opp_graph_us;
 
 static double opp_now_us(void) {
@@ -113,8 +114,8 @@ static void opp_add(const struct ggml_tensor * node, int n_fused, double us) {
 }
 
 static void opp_add_key(const char * key, double us, double bytes) {
-    if (opp_seen == 0) {
-        return;   // the first graph runs cold: left out
+    if (opp_seen < opp_skip()) {
+        return;   // the first graphs: left out (cold, or still moving pages)
     }
     int i = 0;
     while (i < opp_n_rows && strcmp(opp_rows[i].key, key) != 0) {
@@ -134,9 +135,19 @@ static void opp_add_key(const char * key, double us, double bytes) {
     opp_rows[i].bytes += bytes;
 }
 
+// the graphs left out at the start: GGML_OP_PROFILE_SKIP (default 1, the cold first graph)
+static long opp_skip(void) {
+    static long skip = -1;
+    if (skip < 0) {
+        const char * e = getenv("GGML_OP_PROFILE_SKIP");
+        skip = e ? atol(e) : 1;
+    }
+    return skip;
+}
+
 // called by thread 0 at the end of each graph
 static void opp_graph_done(double us, int n_nodes) {
-    if (opp_seen++ > 0) {
+    if (opp_seen++ >= opp_skip()) {
         opp_graph_us += us;
         opp_graphs++;
     }

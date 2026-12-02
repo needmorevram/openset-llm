@@ -7,6 +7,8 @@
 #    0001 op profile (GGML_OP_PROFILE=1; kernels/op-profile.h)
 #    0002 unary ops on fewer rows than threads are split by elements (decoding; bit-identical)
 #    0003 the Inkling 2 loop controller as one node while decoding (GGML_INK2_FUSE=0: off; kernels/ink2-fuse.inc)
+#    0004 one-token matmuls with a private activation per thread, rows placed on the thread's NUMA node
+#         (GGML_DECODE_MM=0 / GGML_DECODE_MM_PLACE=0: off; kernels/decode-mm.inc)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=${1:?usage: apply.sh <llama.cpp checkout>}

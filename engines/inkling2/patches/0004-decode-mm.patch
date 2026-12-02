@@ -1,0 +1,37 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index eac7c7103..4428982cf 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1338,6 +1338,8 @@ static void ggml_compute_forward_mul_mat_scale(
+     }
+ }
+ 
++#include "decode-mm.inc"   // openset-llm: one-token matmuls with a private activation per thread (GGML_DECODE_MM=0: off)
++
+ void ggml_compute_forward_mul_mat(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1357,6 +1359,11 @@ void ggml_compute_forward_mul_mat(
+         return;
+     }
+ 
++    if (dmm_mul_mat(params, dst)) {
++        ggml_compute_forward_mul_mat_scale(params, dst);
++        return;
++    }
++
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+     const int ith = params->ith;
+@@ -1723,6 +1730,11 @@ static void ggml_compute_forward_mul_mat_id(
+     GGML_ASSERT(nb1 <= nb2);
+     GGML_ASSERT(nb2 <= nb3);
+ 
++    if (dmm_mul_mat_id(params, dst)) {
++        ggml_compute_forward_mul_mat_id_scale(params, dst);
++        return;
++    }
++
+     // row groups
+     const int n_ids = ids->ne[0]; // n_expert_used
+     const int n_as  = ne02;       // n_expert
