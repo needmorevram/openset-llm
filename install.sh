@@ -10,6 +10,9 @@
 #   ./install.sh --no-mtp        # skip the speculative-decoding head (saves 1.4 GB of download; 1.4-1.9x slower)
 #   ./install.sh --check         # only print what this machine will get, then exit
 #   ./install.sh --model-only    # keep the engine already in $OPENSET_LLM_HOME/bin, just fetch + prepare the model
+#   ./install.sh --model inkling2-mini   # Inkling 2 Mini instead of Bonsai: upstream llama.cpp + engines/inkling2/,
+#                                        #   installed in $OPENSET_LLM_HOME/inkling2-mini (needs 24 GB of RAM)
+#   ./install.sh --model-file PATH       # use this GGUF instead of downloading the model (linked, not copied)
 #
 # Everything goes to $OPENSET_LLM_HOME (default ~/.openset-llm). Model weights come from Hugging Face; nothing is redistributed.
 set -euo pipefail
@@ -25,6 +28,7 @@ MIN_RAM_KB=7600000      # an "8 GB" machine reports ~7.6-8.1 GB; the server's re
 MIN_DISK_GB=15          # base 6.0 + MTP sidecar 1.4 + grafted model 6.2 at peak, + the build
 
 PORTABLE=0; BIN_URL=${OPENSET_LLM_BIN_URL:-}; MTP=1; CHECK_ONLY=0; MODEL_ONLY=0; PREBUILT=0; ENGINE_ID_ONLY=0
+MODEL_NAME=bonsai; MODEL_FILE_PATH=
 RELEASE_URL=${OPENSET_LLM_RELEASE_URL:-https://github.com/opensetlabs/openset-llm/releases/latest/download}
 RELEASE_TARBALL=openset-llm-linux-x86_64.tar.gz
 while [ $# -gt 0 ]; do
@@ -36,7 +40,9 @@ while [ $# -gt 0 ]; do
     --no-mtp) MTP=0 ;;
     --check) CHECK_ONLY=1 ;;
     --model-only) MODEL_ONLY=1 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    --model) [ $# -ge 2 ] || { echo "--model needs a name (bonsai or inkling2-mini)" >&2; exit 2; }; MODEL_NAME=$2; shift ;;
+    --model-file) [ $# -ge 2 ] || { echo "--model-file needs a path" >&2; exit 2; }; MODEL_FILE_PATH=$2; shift ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
@@ -45,8 +51,42 @@ done
 say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-# What the engine is built from: the pinned fork commit, the patches and the kernels. Not this script, not the docs.
-engine_id() { echo "$FORK_SHA $(cat "$HERE/patches/apply.sh" "$HERE"/patches/*.patch "$HERE"/kernels/* | cksum | cut -d' ' -f1)"; }
+# The model decides the engine. Bonsai (the default): PrismML's fork + patches/ + kernels/. Inkling 2 Mini: upstream
+# llama.cpp + engines/inkling2/ (engine.sh says which commit and which model file), in a folder of its own.
+APPLY=$HERE/patches/apply.sh
+ENGINE_FILES=("$HERE/patches/apply.sh" "$HERE"/patches/*.patch "$HERE"/kernels/*)
+case $MODEL_NAME in
+  bonsai) ;;
+  inkling2-mini)
+    . "$HERE/engines/inkling2/engine.sh"
+    PREFIX=$PREFIX/$ENGINE_NAME
+    FORK_URL=$ENGINE_URL; FORK_SHA=$ENGINE_SHA
+    BASE_REPO=$MODEL_REPO; BASE_FILE=$MODEL_FILE; MTP=0
+    MIN_RAM_KB=$MODEL_MIN_RAM_KB; MIN_DISK_GB=$MODEL_MIN_DISK_GB
+    APPLY=$HERE/engines/inkling2/apply.sh
+    ENGINE_FILES=("$HERE"/engines/inkling2/*.sh)
+    for f in "$HERE"/engines/inkling2/patches/* "$HERE"/engines/inkling2/kernels/*; do
+      [ -e "$f" ] && ENGINE_FILES+=("$f")
+    done
+    [ "$PREBUILT" = 0 ] && [ -z "$BIN_URL" ] \
+      || die "no prebuilt engine exists for $MODEL_NAME yet: run without --prebuilt and --bin-url to build it here" ;;
+  *) die "unknown model: $MODEL_NAME (choose bonsai or inkling2-mini)" ;;
+esac
+# --model-file is checked before anything is built or downloaded
+if [ -n "$MODEL_FILE_PATH" ]; then
+  [ -f "$MODEL_FILE_PATH" ] || die "--model-file: no such file: $MODEL_FILE_PATH"
+  [ "$(head -c 4 "$MODEL_FILE_PATH")" = GGUF ] || die "--model-file: $MODEL_FILE_PATH is not a GGUF model file"
+  if [ -n "${MODEL_ARCH:-}" ]; then   # the architecture's keys sit at the start of the header
+    header=$(head -c 65536 "$MODEL_FILE_PATH" | tr -d '\000')
+    case $header in
+      *"$MODEL_ARCH.block_count"*) ;;
+      *) die "--model-file: $MODEL_FILE_PATH is not the $MODEL_ARCH architecture this engine reads. $MODEL_ARCH_HINT" ;;
+    esac
+  fi
+fi
+
+# What the engine is built from: the pinned commit, the patches and the kernels. Not this script, not the docs.
+engine_id() { echo "$FORK_SHA $(cat "${ENGINE_FILES[@]}" | cksum | cut -d' ' -f1)"; }
 if [ "$ENGINE_ID_ONLY" = 1 ]; then engine_id; exit 0; fi
 if [ "$PREBUILT" = 1 ]; then
   [ -z "$BIN_URL" ] || die "--prebuilt and --bin-url cannot be used together"
@@ -84,7 +124,11 @@ cpu_path() {
 [ "$(uname -s)" = Linux ] || die "Linux only for now (on a Mac, PrismML's Metal build is the faster choice)."
 CPU=$(cpu_path); CPU_KIND=${CPU%%|*}
 say "CPU: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | sed 's/^ //' || uname -m)"
-say "Path: ${CPU#*|}"
+if [ "$MODEL_NAME" = bonsai ]; then
+  say "Path: ${CPU#*|}"
+else
+  say "Path: upstream llama.cpp's own CPU kernels for $MODEL_NAME (this repo's kernels for it are in progress)"
+fi
 [ "$CPU_KIND" = unsupported ] && die "${CPU#*|}"
 
 # ---------------------------------------------------------------- RAM / disk check
@@ -94,6 +138,9 @@ if [ -r /sys/fs/cgroup/memory.max ]; then           # containers: the cgroup lim
   [ "$lim" != max ] && [ $((lim / 1024)) -lt "$mem_kb" ] && mem_kb=$((lim / 1024))
 fi
 say "RAM: $((mem_kb / 1024)) MiB"
+if [ "$mem_kb" -lt "$MIN_RAM_KB" ] && [ "$MODEL_NAME" != bonsai ]; then
+  die "$MODEL_NAME needs a machine with at least $((MIN_RAM_KB / 1000000)) GB of RAM (found $((mem_kb / 1024)) MiB)."
+fi
 if [ "$mem_kb" -lt "$MIN_RAM_KB" ]; then
   die "this needs a machine with at least 8 GB of RAM (found $((mem_kb / 1024)) MiB).
        The model alone is ~6 GB resident and the server needs close to 8 GB at its peak; below 8 GB it will be OOM-killed."
@@ -220,13 +267,13 @@ elif [ -n "$BIN_URL" ]; then
   fi
   publish_bin_update
 else
-  stamp="$FORK_SHA portable=$PORTABLE $(cat "$HERE/install.sh" "$HERE/patches/apply.sh" "$HERE"/patches/*.patch "$HERE"/kernels/* | cksum | cut -d' ' -f1)"
+  stamp="$FORK_SHA portable=$PORTABLE $(cat "$HERE/install.sh" "${ENGINE_FILES[@]}" | cksum | cut -d' ' -f1)"
 fi
 if [ "$BUILD" = 1 ] && [ -x "$PREFIX/bin/llama-server" ] && [ "$(cat "$PREFIX/bin/.stamp" 2>/dev/null)" = "$stamp" ]; then
   say "Engine already built for this source; skipping the build"
 elif [ "$BUILD" = 1 ]; then
   if [ ! -d "$SRC/.git" ]; then
-    say "Cloning PrismML llama.cpp @ ${FORK_SHA:0:7}"
+    say "Cloning ${FORK_URL#https://github.com/} @ ${FORK_SHA:0:7}"
     for try in 1 2 3; do   # GitHub drops a connection now and then
       rm -rf "$SRC"; git clone -q "$FORK_URL" "$SRC" && break
       [ "$try" = 3 ] && die "could not clone $FORK_URL after 3 tries; check the network and run this again"
@@ -234,7 +281,7 @@ elif [ "$BUILD" = 1 ]; then
     done
   fi
   git -C "$SRC" checkout -q "$FORK_SHA"
-  sh "$HERE/patches/apply.sh" "$SRC"
+  sh "$APPLY" "$SRC"
   gen=(); command -v ninja >/dev/null && gen=(-G Ninja)
   common=(-DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF)
   if [ "$PORTABLE" = 1 ]; then
@@ -310,6 +357,12 @@ get() {   # repo file dest
   fi
   mv "$3.part" "$3"
 }
+if [ -n "$MODEL_FILE_PATH" ] && [ ! -f "$M/model.gguf" ]; then
+  # a file already on disk stands in for the download (get skips a destination that exists); after the graft (Bonsai)
+  # or the rename (no MTP head) the link is all that is left of it here; the file was checked at the start
+  ln -sfn "$(cd "$(dirname "$MODEL_FILE_PATH")" && pwd)/$(basename "$MODEL_FILE_PATH")" "$M/base.gguf"
+  say "Using $MODEL_FILE_PATH (linked, not copied)"
+fi
 if [ ! -f "$M/model.gguf" ]; then
   get "$BASE_REPO" "$BASE_FILE" "$M/base.gguf"
   if [ "$MTP" = 1 ]; then
@@ -330,6 +383,7 @@ if [ ! -f "$M/model.gguf" ]; then
   fi
 fi
 
-say "Done. $(du -sh "$M/model.gguf" | cut -f1) model in $M"
-echo "Start it:           $HERE/serve"
+say "Done. $(du -shL "$M/model.gguf" | cut -f1) model in $M"
+if [ "$MODEL_NAME" = bonsai ]; then echo "Start it:           $HERE/serve"
+else echo "Start it:           $HERE/serve --model $MODEL_NAME"; fi
 echo "Then chat:          open http://127.0.0.1:8080 in a browser   (API for code: http://127.0.0.1:8080/v1)"

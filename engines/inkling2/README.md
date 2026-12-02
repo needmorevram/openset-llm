@@ -1,0 +1,62 @@
+# Inkling 2 Mini on the CPU (work in progress)
+
+The goal: Thinking Machines' Inkling 2 Mini (26B, 128 experts, 8 active) at 20 tokens per second on a CPU-only
+machine. The first machine is a dual-socket Intel Xeon Gold 6152 (Skylake-SP: AVX-512 without VNNI, 2 × 22 cores,
+2 NUMA nodes). Every number below was measured on that one machine on 2026-12-02.
+
+```sh
+./install.sh --model inkling2-mini     # builds the engine, downloads the model (17.6 GB); needs 24 GB of RAM
+./serve --model inkling2-mini          # http://127.0.0.1:8080, 64k context
+```
+
+`--model-file PATH` uses a GGUF already on disk instead of downloading it (it is linked, not copied). It must be the
+current file: Inkling 2 Mini GGUFs made before 2026-11-21 name the architecture `inkling2` and count 48 layers instead
+of 24, and the engine does not load them. Their weights are the same: all 732 tensors of the old Unsloth
+`UD-Q4_K_XL` file are byte-identical to the current one, some under new names.
+
+## The engine
+
+Upstream llama.cpp (ggml-org) at the commit in `engine.sh`, with this directory's patches on top (`apply.sh`; none
+yet). Not PrismML's fork, which the Bonsai engine is built on: the fork predates Inkling 2, and none of the Bonsai
+patches apply to this model (its weights are NVFP4 experts and Q8_0 attention, not ternary).
+
+## How far 20 tok/s is
+
+Decoding reads every weight it uses once per token, so the memory bandwidth sets a ceiling:
+
+| | |
+|---|---|
+| weights read per token | 4.12 GB: 1.78 GB attention (Q8_0), 1.85 GB of the 8 experts in each layer pass (NVFP4), 0.49 GB output head (Q8_0) |
+| layer passes per token | 48: 24 layers stored, layers 6–17 run three times |
+| read bandwidth, one socket | 62 GB/s (a plain OpenMP read loop) |
+| read bandwidth, both sockets, each reading its own memory | 110 GB/s |
+| ceiling, one socket / both sockets | 15 / 26.7 tok/s |
+
+So 20 tok/s takes about 75 % of both sockets' bandwidth, with the weights split between the two NUMA nodes, or
+speculative decoding (a DSpark drafter exists for this model), or both.
+
+## Step 1: stock upstream, compared with the build people use today
+
+Unsloth's llama.cpp build (b12588) is the usual way to run this model on a CPU. One socket, 11 threads:
+
+| | this engine (upstream `51b2562cd`) | Unsloth b12588 |
+|---|---|---|
+| decode, llama-bench tg32, 2 runs | **7.58–7.62 tok/s** | 7.25–7.32 tok/s |
+| greedy tokens, 6 prompts × 64 | 3 prompts identical to Unsloth's; the other 3 part at a near-tie (top-2 logprob gap 0.017–0.10) | — |
+| perplexity, 10 × 512 tokens of this repo's README, CHANGELOG and the GPL-3 text | 4.3149 ± 0.19 | 4.2983 ± 0.19 |
+
+Measure with the weights in the same socket's memory as the threads: `numactl --cpunodebind=1 --membind=1
+llama-bench -lm none ...`. With the default memory-mapped load, the weights stay in the page cache wherever the file
+was first read, and `--membind` does not move them: the same command measured 5.90 tok/s with the file cached on the
+other socket.
+
+With identical weights, the 0.39 % perplexity gap comes from upstream's changes to the Inkling 2 graph after that
+build (#32855, #32940, #32948, #33186: the same maths in a different order of operations). Neither side is a known
+ground truth; this engine's stock build is the reference every later change is checked against.
+
+## Next
+
+1. Profile one decoded token: where the time goes beside the 4.12 GB of weights (currently 30 GB/s of 62).
+2. Kernels for this CPU: NVFP4 experts and Q8_0 matrices with AVX-512 (no VNNI), and fewer, fused small ops.
+3. Both sockets: each weight matrix split between the two NUMA nodes, each socket's threads on its own half.
+4. DSpark speculative decoding on the CPU, if 20 tok/s still needs it.

@@ -3,22 +3,23 @@
 # server, and opens the chat page in your browser when it is ready. Ctrl+C stops it.
 #
 #   ./start                 # http://127.0.0.1:8080
-#   ./start --port 9000     # any ./serve option works here too
+#   ./start --port 9000     # any ./serve option works here too (--model inkling2-mini installs and runs that model)
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=${OPENSET_LLM_HOME:-$HOME/.openset-llm}
-HOST=127.0.0.1; PORT=8080; WEBUI=1; args=("$@")
+HOST=127.0.0.1; PORT=8080; WEBUI=1; INSTALL_ARGS=(); args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   case ${args[i]} in
     --host) HOST=${args[i+1]:-127.0.0.1} ;;
     --port) PORT=${args[i+1]:-8080} ;;
     --no-webui) WEBUI=0 ;;
+    --model) case ${args[i+1]:-} in bonsai|'') ;; *) PREFIX=$PREFIX/${args[i+1]}; INSTALL_ARGS=(--model "${args[i+1]}") ;; esac ;;
   esac
 done
 case "${1:-}" in -h|--help) sed -n '2,6p' "$0"; exit 0 ;; esac
 if ! { [ -x "$PREFIX/bin/llama-server" ] && [ -f "$PREFIX/models/model.gguf" ]; }; then
   echo "First run: installing (this downloads the model and can take a while)..."
-  bash "$HERE/install.sh"
+  bash "$HERE/install.sh" "${INSTALL_ARGS[@]}"
 fi
 SHOW=$HOST
 case $HOST in 0.0.0.0) SHOW=127.0.0.1 ;; ::) SHOW=::1 ;; esac

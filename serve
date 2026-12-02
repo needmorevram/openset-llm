@@ -19,15 +19,19 @@
 #   ./serve --fl128               # EXPERIMENTAL: a faster variant that is not bit-identical
 #   ./serve --spec-adapt          # EXPERIMENTAL: adaptive draft depth (--spec-depth N; default 3, 5 on >= 12 GB RAM)
 #   ./serve -- <extra llama-server flags>
+#   ./serve --model inkling2-mini # Inkling 2 Mini (./install.sh --model inkling2-mini), 64k context; the switches above
+#                                 #   for speculation, the attention cache and --multi are Bonsai-only for now
 #
 # Defaults are the fastest settings.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=${OPENSET_LLM_HOME:-$HOME/.openset-llm}
 HOST=127.0.0.1; PORT=8080; CTX=; THREADS=$(nproc); SPEC=1; SPEC_FORCE=0; X1=1; MULTI=0; THINK=off; EXTRA=(); ADAPT=0; DEPTH=; FL128=0; KV8=0; KVQ=0; RESUME=1; WEBUI=1
+MODEL_NAME=bonsai
 while [ $# -gt 0 ]; do
   case $1 in
-    --host|--port|--ctx|--threads|--multi|--spec-depth) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;;&
+    --host|--port|--ctx|--threads|--multi|--spec-depth|--model) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;;&
+    --model) MODEL_NAME=$2; shift ;;
     --host) HOST=$2; shift ;;
     --port) PORT=$2; shift ;;
     --ctx) CTX=$2; shift ;;
@@ -45,13 +49,19 @@ while [ $# -gt 0 ]; do
     --no-resume) RESUME=0 ;;
     --no-webui) WEBUI=0 ;;
     --) shift; EXTRA=("$@"); break ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (pass llama-server flags after --)" >&2; exit 2 ;;
   esac
   shift
 done
+INSTALL=./install.sh
+case $MODEL_NAME in
+  bonsai) ;;
+  inkling2-mini) . "$HERE/engines/inkling2/engine.sh"; PREFIX=$PREFIX/$ENGINE_NAME; INSTALL="./install.sh --model $MODEL_NAME" ;;
+  *) echo "unknown model: $MODEL_NAME (choose bonsai or inkling2-mini)" >&2; exit 2 ;;
+esac
 BIN=$PREFIX/bin; MODEL=$PREFIX/models/model.gguf
-[ -x "$BIN/llama-server" ] && [ -f "$MODEL" ] || { echo "not installed: run ./install.sh first" >&2; exit 1; }
+[ -x "$BIN/llama-server" ] && [ -f "$MODEL" ] || { echo "not installed: run $INSTALL first" >&2; exit 1; }
 [ -f "$PREFIX/models/no-mtp" ] && SPEC=0
 case $MULTI in ''|*[!0-9]*) echo "--multi takes a number of streams (2-8)" >&2; exit 2 ;; esac
 for v in "$PORT" "$THREADS" ${CTX:+"$CTX"} ${DEPTH:+"$DEPTH"}; do
@@ -71,6 +81,32 @@ for numeric_name in PORT THREADS CTX MULTI DEPTH; do
   fi
   printf -v "$numeric_name" '%s' "$numeric_value"
 done
+if [ "$MODEL_NAME" != bonsai ]; then
+  # speculation (Bonsai's MTP head), the compact attention caches and --multi come from patches/, which this model's
+  # engine does not have; say so instead of quietly serving without them
+  bonsai_only=()
+  [ "$SPEC_FORCE" = 1 ] && bonsai_only+=(--spec)
+  [ "$ADAPT" = 1 ] && bonsai_only+=(--spec-adapt)
+  [ -n "$DEPTH" ] && bonsai_only+=(--spec-depth)
+  [ "$FL128" = 1 ] && bonsai_only+=(--fl128)
+  [ "$KV8" = 1 ] && bonsai_only+=(--kv8)
+  [ "$KVQ" != 0 ] && bonsai_only+=("--kv$KVQ")
+  [ "$MULTI" != 0 ] && bonsai_only+=(--multi)
+  if [ ${#bonsai_only[@]} -gt 0 ]; then
+    echo "${bonsai_only[*]}: not available for $MODEL_NAME yet (these switches are Bonsai's)" >&2; exit 2
+  fi
+  CTX=${CTX:-$MODEL_CTX}
+  args=(-m "$MODEL" -t "$THREADS" -c "$CTX" --host "$HOST" --port "$PORT")
+  [ "$WEBUI" = 0 ] && args+=(--no-webui)
+  ALIAS=$MODEL_NAME   # the model id the API reports; your own --alias after -- wins
+  for a in "${EXTRA[@]}"; do case $a in -a|--alias) ALIAS= ;; esac; done
+  [ -n "$ALIAS" ] && args+=(--alias "$ALIAS")
+  export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  SHOW=$HOST; [ "$HOST" = 0.0.0.0 ] && SHOW=127.0.0.1
+  [ "$WEBUI" = 1 ] && echo "chat: open http://$SHOW:$PORT in a browser (the page answers once the model has loaded)" >&2
+  echo "serving $MODEL_NAME on http://$HOST:$PORT/v1 (engine: upstream llama.cpp ${ENGINE_SHA:0:9}, ctx: $CTX, threads: $THREADS)" >&2
+  exec "$BIN/llama-server" "${args[@]}" "${EXTRA[@]}"
+fi
 CKPT=1; RESUME_MODE=full
 if [ "$MULTI" -ge 2 ]; then
   # X2: N streams share each pass over the weights. --ctx is per stream here. Speculation is off (X1/MTP + X2 is untested).
