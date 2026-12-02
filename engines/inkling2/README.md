@@ -16,8 +16,8 @@ of 24, and the engine does not load them. Their weights are the same: all 732 te
 
 ## The engine
 
-Upstream llama.cpp (ggml-org) at the commit in `engine.sh`, with this directory's patches on top (`apply.sh`; none
-yet). Not PrismML's fork, which the Bonsai engine is built on: the fork predates Inkling 2, and none of the Bonsai
+Upstream llama.cpp (ggml-org) at the commit in `engine.sh`, with this directory's patches and kernels on top
+(`apply.sh` lists them). Not PrismML's fork, which the Bonsai engine is built on: the fork predates Inkling 2, and none of the Bonsai
 patches apply to this model (its weights are NVFP4 experts and Q8_0 attention, not ternary).
 
 ## How far 20 tok/s is
@@ -54,9 +54,26 @@ With identical weights, the 0.39 % perplexity gap comes from upstream's changes 
 build (#32855, #32940, #32948, #33186: the same maths in a different order of operations). Neither side is a known
 ground truth; this engine's stock build is the reference every later change is checked against.
 
+## Step 2: where one token's time goes
+
+`GGML_OP_PROFILE=1` (patch 0001, `kernels/op-profile.h`) times every node of the CPU graph on thread 0, compute and
+the barrier after it, and prints a table at exit. Socket 1, 11 threads, llama-bench tg32 (7.59 tok/s, 130.8 ms per
+token, 128.6 ms of it in nodes):
+
+| what | ms per token | weights read per token | read rate |
+|---|---|---|---|
+| Q8_0 matrices: attention (Q, K, V, output, gate, relative) and the output head, 289 calls | 45.8 | 1.86 GB | 41 GB/s |
+| NVFP4 experts: gate+up and down, 8 of 128 per layer pass | 42.5 | 1.58 GB | 36–38 GB/s |
+| F32 matrices: the loop controllers and the depth mixes, 576 calls | 10.7 | 0.23 GB | 22 GB/s |
+| unary ops (tanh, sigmoid, ...), 385 calls at 27 µs each | 10.3 | | |
+| Q8_0 experts (the 4 layers the file keeps at 8 bits) | 5.0 | 0.27 GB | 54 GB/s |
+| about 4,000 other small nodes (add, norm, concat, copies, attention, ...), each with a barrier | ~13 | | |
+
+At one socket's 62 GB/s the weights alone take 64 ms. The rest is the matmul kernels reading at 22–41 GB/s instead
+of ~60, and ~34 ms of small ops.
+
 ## Next
 
-1. Profile one decoded token: where the time goes beside the 4.12 GB of weights (currently 30 GB/s of 62).
-2. Kernels for this CPU: NVFP4 experts and Q8_0 matrices with AVX-512 (no VNNI), and fewer, fused small ops.
-3. Both sockets: each weight matrix split between the two NUMA nodes, each socket's threads on its own half.
-4. DSpark speculative decoding on the CPU, if 20 tok/s still needs it.
+1. Kernels for this CPU: NVFP4 experts and Q8_0 matrices with AVX-512 (no VNNI), and fewer, fused small ops.
+2. Both sockets: each weight matrix split between the two NUMA nodes, each socket's threads on its own half.
+3. DSpark speculative decoding on the CPU, if 20 tok/s still needs it.

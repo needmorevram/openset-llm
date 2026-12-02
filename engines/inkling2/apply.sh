@@ -2,8 +2,8 @@
 # Apply this repo's Inkling 2 changes to an upstream llama.cpp checkout at ENGINE_SHA (engine.sh). Idempotent: the
 # checkout's tracked files are reset first.
 #   sh engines/inkling2/apply.sh <llama.cpp checkout>
-# 1. kernels/*  -> ggml/src/ggml-cpu/   (none yet)
-# 2. patches/0*.patch, in order          (none yet: the engine is stock upstream llama.cpp)
+# 1. kernels/*  -> ggml/src/ggml-cpu/
+# 2. patches/0*.patch, in order: 0001 op profile (GGML_OP_PROFILE=1; kernels/op-profile.h)
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=${1:?usage: apply.sh <llama.cpp checkout>}
